@@ -11,6 +11,8 @@ export interface UiState {
   diagnosticsCount: number;
   diagnostics: any[];
   tree: any | null;
+  cursorOffset: number | null;
+  selectionSource: "editor" | "tree" | "diagnostic" | "hover" | "unknown";
 }
 
 type Listener = (state: UiState) => void;
@@ -22,6 +24,8 @@ let state: UiState = {
   diagnosticsCount: 0,
   diagnostics: [],
   tree: null,
+  cursorOffset: null,
+  selectionSource: "unknown",
 };
 
 const listeners = new Set<Listener>();
@@ -68,6 +72,16 @@ export function setTree(tree: any | null) {
   emit();
 }
 
+export function setCursorOffset(offset: number | null) {
+  state = { ...state, cursorOffset: offset };
+  emit();
+}
+
+export function setSelectionSource(source: UiState["selectionSource"]) {
+  state = { ...state, selectionSource: source };
+  emit();
+}
+
 // Útil para tests/reset en HMR.
 export function resetState() {
   state = {
@@ -77,6 +91,8 @@ export function resetState() {
     diagnosticsCount: 0,
     diagnostics: [],
     tree: null,
+    cursorOffset: null,
+    selectionSource: "unknown",
   };
   emit();
 }

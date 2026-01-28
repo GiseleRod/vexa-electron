@@ -8,6 +8,7 @@ function createWindow() {
     height: 900,
     webPreferences: {
       contextIsolation: false,
+      nodeIntegration: true, // necesario para usar require/fs en renderer durante QA
     },
   });
 

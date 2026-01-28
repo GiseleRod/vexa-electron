@@ -5,6 +5,7 @@ import * as monaco from "monaco-editor";
 type EditorApi = {
   revealOffset(offset: number): void;
   revealRange(start: number, end: number): void;
+  offsetToPosition?(offset: number): { line: number; column: number };
   focus(): void;
 };
 

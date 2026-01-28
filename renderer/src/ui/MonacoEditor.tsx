@@ -16,6 +16,8 @@ import {
   setVisualState,
   resetState as resetUiState,
   setTree,
+  setCursorOffset,
+  setSelectionSource,
 } from "../core/coreState";
 import { setEditorApi } from "../core/editorApi";
 
@@ -126,10 +128,15 @@ export function MonacoEditor() {
         getWorker: () => new EditorWorker(),
       };
     }
+    // Exponer monaco para debugging en DevTools (carga de archivo manual)
+    (window as any).monaco = monaco;
 
     if (!containerRef.current) return;
 
     const model = monaco.editor.createModel("", "vexa-template");
+    let lastDocVersion = 0;
+    (window as any).vexaModel = model;
+    (window as any).vexaReady = true;
     let lastCursorOffset: number | null = null;
     const editor = monaco.editor.create(containerRef.current, {
       model,
@@ -137,12 +144,116 @@ export function MonacoEditor() {
       minimap: { enabled: false },
     });
 
+    const normalizeOffset = (pos: any): number | null => {
+      if (pos == null) return null;
+      if (typeof pos === "number") return pos;
+      if (typeof pos === "object" && typeof pos.offset === "number") return pos.offset;
+      return null;
+    };
+
+    const normalizeDiagnostics = (raw: any[]) => {
+      return raw.map((d) => {
+        const severity =
+          typeof d.severity === "number"
+            ? d.severity === 1
+              ? "error"
+              : d.severity === 2
+                ? "warning"
+                : "info"
+            : (d.severity ?? "other").toString().toLowerCase();
+
+        const start = normalizeOffset((d as any).loc?.start);
+        const end = normalizeOffset((d as any).loc?.end);
+        let loc: { start?: number; end?: number } | undefined;
+        if (start != null && end != null) {
+          loc = { start, end };
+        }
+        if (!loc && d.range) {
+          const startPos = model.getOffsetAt(
+            new monaco.Position(d.range.start.line + 1, d.range.start.character + 1)
+          );
+          const endPos = model.getOffsetAt(
+            new monaco.Position(d.range.end.line + 1, d.range.end.character + 1)
+          );
+          loc = { start: startPos, end: endPos };
+        }
+
+        return {
+          ...d,
+          severity,
+          loc,
+        };
+      });
+    };
+
     const updateDiagnostics = (diags: any[]) => {
-      const markers = diags
+      const normalized = normalizeDiagnostics(diags);
+      const adjustUndefinedSymbol = (d: any) => {
+        const match =
+          typeof d.message === "string"
+            ? /(?:Symbol|Variable) '(.+?)' is not defined/.exec(d.message)
+            : null;
+        if (!match || !d.loc?.start || !d.loc?.end) return d;
+        const symbol = match[1];
+        const startPos = model.getPositionAt(d.loc.start);
+        const preferredColumn = Math.max(0, startPos.column - 1);
+
+        const findClosestIndex = (text: string, target: number) => {
+          const indices: number[] = [];
+          let idx = text.indexOf(symbol);
+          while (idx >= 0) {
+            indices.push(idx);
+            idx = text.indexOf(symbol, idx + symbol.length);
+          }
+          if (!indices.length) return null;
+          let best = indices[0];
+          let bestDist = Math.abs(best - target);
+          for (let i = 1; i < indices.length; i += 1) {
+            const candidate = indices[i];
+            const dist = Math.abs(candidate - target);
+            if (dist < bestDist) {
+              best = candidate;
+              bestDist = dist;
+            }
+          }
+          return best;
+        };
+
+        const pickFromLine = (lineNumber: number) => {
+          const lineText = model.getLineContent(lineNumber);
+          const idx = findClosestIndex(lineText, preferredColumn);
+          if (idx == null) return null;
+          const lineStartOffset = model.getOffsetAt(
+            new monaco.Position(lineNumber, 1)
+          );
+          const newStart = lineStartOffset + idx;
+          return { start: newStart, end: newStart + symbol.length };
+        };
+
+        let range = pickFromLine(startPos.lineNumber);
+        if (!range && startPos.lineNumber > 1) {
+          range = pickFromLine(startPos.lineNumber - 1);
+        }
+        if (!range && startPos.lineNumber < model.getLineCount()) {
+          range = pickFromLine(startPos.lineNumber + 1);
+        }
+
+        if (!range) return d;
+        return {
+          ...d,
+          loc: range,
+        };
+      };
+
+      const adjusted = normalized.map((d) =>
+        d.code === "SEM_UNDEFINED_VARIABLE" ? adjustUndefinedSymbol(d) : d
+      );
+
+      const markers = adjusted
         .filter((d) => d.loc?.start != null && d.loc?.end != null)
         .map((d) => {
-          const start = model.getPositionAt(d.loc.start);
-          const end = model.getPositionAt(d.loc.end);
+          const start = model.getPositionAt(d.loc!.start!);
+          const end = model.getPositionAt(d.loc!.end!);
           return {
             severity:
               d.severity === "error"
@@ -159,13 +270,15 @@ export function MonacoEditor() {
             code: d.code,
           };
         });
+
       monaco.editor.setModelMarkers(model, "vexa", markers);
+      setDiagnostics(adjusted);
+      setDiagnosticsCount(adjusted.length);
     };
 
     core.updateDeps({
       publishDiagnostics: (uri: string, diags: any[]) => {
         updateDiagnostics(diags);
-        setDiagnostics(diags);
       },
       getTextForUri: () => model.getValue(),
       log: (msg: string) => console.log(msg),
@@ -197,6 +310,7 @@ export function MonacoEditor() {
         version: nextVersion(),
         languageId: "vexa-template",
       } as any);
+      lastDocVersion = snapshot.document.version;
       setDocMeta({ uri: VIRTUAL_URI, version: snapshot.document.version });
       core.onDocumentChanged(snapshot as any);
       if (lastCursorOffset != null) {
@@ -213,6 +327,8 @@ export function MonacoEditor() {
     const cursorDisposer = editor.onDidChangeCursorPosition(
       (e: monaco.editor.ICursorPositionChangedEvent) => {
         lastCursorOffset = model.getOffsetAt(e.position);
+        setCursorOffset(lastCursorOffset);
+        setSelectionSource("editor");
         core.onCursorMoved(lastCursorOffset);
       }
     );
@@ -365,6 +481,9 @@ export function MonacoEditor() {
         const pos = model.getPositionAt(offset);
         editor.revealPositionInCenter(pos);
         editor.setPosition(pos);
+        setCursorOffset(offset);
+        setSelectionSource("tree");
+        core.onCursorMoved(offset);
         editor.focus();
       },
       revealRange: (start: number, end: number) => {
@@ -378,7 +497,14 @@ export function MonacoEditor() {
         );
         editor.revealRangeInCenter(range);
         editor.setSelection(range);
+        setCursorOffset(start);
+        setSelectionSource("tree");
+        core.onCursorMoved(start);
         editor.focus();
+      },
+      offsetToPosition: (offset: number) => {
+        const pos = model.getPositionAt(offset);
+        return { line: pos.lineNumber, column: pos.column };
       },
       focus: () => editor.focus(),
     });
